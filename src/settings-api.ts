@@ -31,7 +31,7 @@ export type SettingsUpdate = Omit<Config, 'appSecret' | 'appSecretRef' | Nullabl
 
 const SETTINGS_KEYS = new Set([
   'appId', 'domain', 'requireMention', 'dmMode', 'groupAllowlist', 'dmAllowlist',
-  'provider', 'model', 'workspace', 'agentPreset', 'errorMessage', 'enableCardPicker',
+  'provider', 'model', 'workspace', 'agentPreset', 'errorMessage', 'enableCardPicker', 'approvalCards',
   'appSecret', 'expectedRevision',
 ])
 

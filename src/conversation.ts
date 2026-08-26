@@ -19,6 +19,18 @@ export function conversationKey(message: ConversationMessage, workspacePath?: st
   return workspacePath === undefined ? base : `${base}:workspace:${workspacePath}`
 }
 
+/**
+ * A conversation key scoped to a session epoch. `/new` bumps the epoch so the
+ * derived sessionId differs from the current one — opening a fresh Harness
+ * session while the previous session (and its context) stays intact.
+ */
+export function conversationEpochKey(message: ConversationMessage, epoch: number, workspacePath?: string): string {
+  const base = conversationKey(message, workspacePath)
+  // Non-zero epoch diverges the key; epoch 0 keeps the original sessionId so
+  // existing sessions stay intact across the upgrade that added `/new`.
+  return epoch === 0 ? base : `${base}:epoch:${epoch}`
+}
+
 export function toSessionId(domain: DomainName, key: string): SessionId {
   const digest = createHash('sha256').update(`${domain}\0${key}`).digest('hex').slice(0, 40)
   // v2 sessions include the Harness workspace and agent-preset composition.

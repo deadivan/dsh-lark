@@ -30,6 +30,12 @@ export interface Config {
    * long connection). Disabled by default.
    */
   enableCardPicker?: boolean
+  /**
+   * Render dsh agent approvals (sandbox escalation, etc.) as interactive
+   * Feishu cards so they can be answered from the chat. Requires the app to
+   * receive the `card.action.trigger` callback. Disabled by default.
+   */
+  approvalCards?: boolean
 }
 
 export interface SettingsConfig extends Required<Pick<Config,
@@ -41,6 +47,7 @@ export interface SettingsConfig extends Required<Pick<Config,
   workspace?: string
   agentPreset?: string
   enableCardPicker?: boolean
+  approvalCards?: boolean
 }
 
 export interface RuntimeConfig extends Omit<SettingsConfig, 'appSecretRef'> {
@@ -63,6 +70,7 @@ export const ConfigSchema: z<Config> = z.object({
   agentPreset: z.string(),
   errorMessage: z.string().default(DEFAULT_ERROR_MESSAGE),
   enableCardPicker: z.boolean().default(false).description('Send an interactive workspace-picker card on /workspace'),
+  approvalCards: z.boolean().default(false).description('Render dsh agent approvals as Feishu cards'),
 })
 
 export function resolveSettingsConfig(config: Config): SettingsConfig {
@@ -85,6 +93,7 @@ export function resolveSettingsConfig(config: Config): SettingsConfig {
     ...(config.workspace === undefined ? {} : { workspace: config.workspace }),
     ...(config.agentPreset === undefined ? {} : { agentPreset: config.agentPreset }),
     ...(config.enableCardPicker === undefined ? {} : { enableCardPicker: config.enableCardPicker }),
+    ...(config.approvalCards === undefined ? {} : { approvalCards: config.approvalCards }),
   }
 }
 

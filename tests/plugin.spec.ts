@@ -20,6 +20,9 @@ function fakeBridge(reply: (...args: any[]) => Promise<string> = async () => 'ok
     workspaceCurrent: vi.fn(async (): Promise<WorkspaceSummary | undefined> => undefined),
     workspaceAdd: vi.fn(async (_path: string): Promise<WorkspaceSummary> => ({ path: '/added', title: 'added' })),
     workspaceSwitch: vi.fn(async (_conversation: any, _selector: string): Promise<WorkspaceSummary> => ({ path: '/switched', title: 'switched' })),
+    sessionNew: vi.fn(async (_conversation: any): Promise<{ epoch: number }> => ({ epoch: 1 })),
+    ownsAgent: vi.fn((_agent: any): boolean => true),
+    chatForSession: vi.fn((_sessionId: string) => undefined),
   }
 }
 

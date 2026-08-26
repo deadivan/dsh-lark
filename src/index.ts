@@ -15,6 +15,7 @@ import { HarnessConversationService } from './harness.ts'
 import { startChannel } from './channel.ts'
 import { LarkRuntime } from './runtime.ts'
 import { createDurableChatWorkspaceStore } from './chat-workspace.ts'
+import { createDurableChatEpochStore } from './session-epoch.ts'
 import { createSettingsApi } from './settings-api.ts'
 import { handleSettingsRequest, SETTINGS_PATH } from './web.ts'
 
@@ -46,6 +47,11 @@ export async function apply(ctx: Context, rawConfig: PluginConfig): Promise<void
   const chatWorkspace = await createDurableChatWorkspaceStore(ctx)
   ctx.effect(() => () => void chatWorkspace.dispose(), 'dsh-lark: chat workspace store')
 
+  // Durable per-chat session-epoch counter so `/new` keeps opening fresh
+  // sessions across restarts (falls back to in-memory when storage is absent).
+  const chatEpochs = await createDurableChatEpochStore(ctx)
+  ctx.effect(() => () => void chatEpochs.dispose(), 'dsh-lark: chat epoch store')
+
   const settingsScope = settings.register(
     settingsNamespace(LARK_SETTINGS_NAMESPACE),
     ConfigSchema,
@@ -67,8 +73,9 @@ export async function apply(ctx: Context, rawConfig: PluginConfig): Promise<void
         agentPresets,
         workspaceRegistry,
         chatWorkspaces: chatWorkspace.store,
+        chatEpochs: chatEpochs.store,
       }, config)
-      return startChannel(config, bridge, createLarkChannel, ctx.logger, console)
+      return startChannel(config, bridge, createLarkChannel, ctx.logger, console, ctx as never)
     },
   })
 

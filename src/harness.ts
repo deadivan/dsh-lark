@@ -1,11 +1,13 @@
 import { basename } from 'node:path'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { conversationKey, summarizeTurn, toSessionId } from './conversation.ts'
+import { conversationKey, conversationEpochKey, summarizeTurn, toSessionId } from './conversation.ts'
 import type { ConversationMessage } from './conversation.ts'
 import type { DomainName } from './config.ts'
 import { createMemoryChatWorkspaceStore } from './chat-workspace.ts'
 import type { ChatWorkspaceStore } from './chat-workspace.ts'
+import { createMemoryChatEpochStore } from './session-epoch.ts'
+import type { ChatEpochStore } from './session-epoch.ts'
 import type { WorkspaceSummary } from './workspace-command.ts'
 
 interface AgentLike {
@@ -41,6 +43,7 @@ export interface HarnessDependencies {
     create(path: string, title?: string): Promise<WorkspaceLike>
   }
   chatWorkspaces?: ChatWorkspaceStore
+  chatEpochs?: ChatEpochStore
 }
 
 export interface HarnessBridgeConfig {
@@ -56,23 +59,29 @@ export interface InboundMessage extends ConversationMessage { content: string }
 export class HarnessConversationService {
   private readonly handles = new Map<string, Promise<AgentHandleLike>>()
   private readonly chatWorkspaces: ChatWorkspaceStore
+  private readonly chatEpochs: ChatEpochStore
+  private readonly sessionChat = new Map<string, ConversationMessage>()
 
   constructor(private readonly deps: HarnessDependencies, private readonly config: HarnessBridgeConfig) {
     this.chatWorkspaces = deps.chatWorkspaces ?? createMemoryChatWorkspaceStore()
+    this.chatEpochs = deps.chatEpochs ?? createMemoryChatEpochStore()
   }
 
   async reply(message: InboundMessage): Promise<string> {
     const chatKey = conversationKey(message)
     const selectedPath = await this.chatWorkspaces.get(chatKey)
+    const epoch = await this.chatEpochs.get(chatKey)
     // Only an explicit `/workspace` selection diverges the session key: an
     // unselected chat keeps the plain key so existing sessions stay intact
     // across upgrades, while a switched chat gets a fresh session in its dir.
+    // `/new` bumps the epoch so its derived sessionId is a fresh session too.
     const key = selectedPath !== undefined
-      ? conversationKey(message, selectedPath)
-      : conversationKey(message)
+      ? conversationEpochKey(message, epoch, selectedPath)
+      : conversationEpochKey(message, epoch)
     const cwdPath = selectedPath ?? await this.resolveWorkspacePath()
     const handle = await this.getOrCreate(key, cwdPath)
     const agent = handle.agent
+    this.sessionChat.set(String(agent.session.id), message)
     await agent.whenIdle()
     const firstSeq = agent.session.seq
     agent.followup(createUserMessage({
@@ -127,6 +136,35 @@ export class HarnessConversationService {
     const chatKey = conversationKey(conversation)
     await this.chatWorkspaces.set(chatKey, ws.path)
     return { path: ws.path, title: ws.title }
+  }
+
+  /**
+   * Start a fresh conversation for a chat: bump its session epoch so the next
+   * message derives a new sessionId (a new Harness session with clean context).
+   * The previous session and its history are left untouched.
+   */
+  async sessionNew(message: InboundMessage): Promise<{ epoch: number }> {
+    const chatKey = conversationKey(message)
+    const selectedPath = await this.chatWorkspaces.get(chatKey)
+    const currentEpoch = await this.chatEpochs.get(chatKey)
+    // Drop the cache entry for the *current* session key so its live agent is
+    // released; the next reply with the bumped epoch opens a fresh session.
+    const currentKey = selectedPath !== undefined
+      ? conversationEpochKey(message, currentEpoch, selectedPath)
+      : conversationEpochKey(message, currentEpoch)
+    this.handles.delete(currentKey)
+    const epoch = await this.chatEpochs.bump(chatKey)
+    return { epoch }
+  }
+
+  /** Whether an agent session was created by this bridge (i.e. a lark chat). */
+  ownsAgent(agent: { session: { id: unknown } }): boolean {
+    return this.sessionChat.has(String(agent.session.id))
+  }
+
+  /** The lark conversation that owns a session id, if this bridge created it. */
+  chatForSession(sessionId: string): ConversationMessage | undefined {
+    return this.sessionChat.get(sessionId)
   }
 
   async dispose(): Promise<void> {
