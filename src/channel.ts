@@ -1,7 +1,22 @@
 import { Domain, LoggerLevel, createLarkChannel } from '@larksuiteoapi/node-sdk'
-import type { LarkChannel, LarkChannelOptions, NormalizedMessage } from '@larksuiteoapi/node-sdk'
+import type { CardActionEvent, LarkChannel, LarkChannelOptions, NormalizedMessage } from '@larksuiteoapi/node-sdk'
 import type { RuntimeConfig } from './config.ts'
 import type { HarnessConversationService } from './harness.ts'
+import {
+  buildWorkspaceCard,
+  parseWorkspaceCommand,
+  workspaceAddedText,
+  workspaceHelpText,
+  workspaceListText,
+  workspaceSwitchedText,
+} from './workspace-command.ts'
+import type { WorkspaceCommand } from './workspace-command.ts'
+import type { ConversationMessage } from './conversation.ts'
+import { parseSessionCommand, sessionHelpText, sessionNewText } from './session-command.ts'
+import type { SessionCommand } from './session-command.ts'
+import { buildApprovalSender } from './approval.ts'
+import type { ApprovalRequest } from './approval.ts'
+import { appendFileSync } from 'node:fs'
 
 export type ChannelFactory = (options: LarkChannelOptions) => LarkChannel
 export interface PluginLogger {
@@ -10,12 +25,20 @@ export interface PluginLogger {
   error(message: string): unknown
 }
 
+type HarnessBridge = Pick<HarnessConversationService,
+  'reply' | 'dispose' | 'workspaceList' | 'workspaceCurrent' | 'workspaceAdd' | 'workspaceSwitch' | 'sessionNew' | 'ownsAgent' | 'chatForSession'>
+
+interface ApprovalEventContext {
+  on(event: 'approval/request', callback: (req: ApprovalRequest, next: () => unknown) => unknown, prepend?: boolean): void
+}
+
 export async function startChannel(
   config: Omit<RuntimeConfig, 'appSecretRef'>,
-  bridge: Pick<HarnessConversationService, 'reply' | 'dispose'>,
+  bridge: HarnessBridge,
   factory: ChannelFactory = createLarkChannel,
   logger: PluginLogger = console,
   terminalLogger?: Pick<PluginLogger, 'error'>,
+  ctx?: ApprovalEventContext,
 ): Promise<() => Promise<void>> {
   const logError = (message: string) => {
     logger.error(message)
@@ -43,10 +66,105 @@ export async function startChannel(
     },
   })
 
+  const conversation = (message: NormalizedMessage): ConversationMessage => {
+    const chat: ConversationMessage = { chatId: message.chatId, chatType: message.chatType }
+    if (message.threadId !== undefined) chat.threadId = message.threadId
+    return chat
+  }
+
+  /** Execute a `/workspace` command. Returns markdown to send, or `null` when the card was already sent. */
+  const runWorkspaceCommand = async (command: WorkspaceCommand, message: NormalizedMessage): Promise<string | null> => {
+    const chat = conversation(message)
+    switch (command.kind) {
+      case 'list': {
+        const current = await bridge.workspaceCurrent(chat)
+        if (config.enableCardPicker) {
+          const workspaces = await bridge.workspaceList()
+          await channel.send(message.chatId, { card: buildWorkspaceCard(workspaces, current?.path) }, {
+            replyTo: message.messageId,
+            replyInThread: message.threadId !== undefined,
+          })
+          return null
+        }
+        return workspaceListText(await bridge.workspaceList(), current?.path)
+      }
+      case 'add': {
+        const workspace = await bridge.workspaceAdd(command.path)
+        return workspaceAddedText(workspace)
+      }
+      case 'switch': {
+        const workspace = await bridge.workspaceSwitch(chat, command.selector)
+        return workspaceSwitchedText(workspace)
+      }
+      case 'help':
+        return workspaceHelpText()
+      default: {
+        const _exhaustive: never = command
+        throw new Error(`unhandled workspace command: ${String(_exhaustive)}`)
+      }
+    }
+  }
+
+  /** Execute a `/new` session command. Returns markdown to send. */
+  const runSessionCommand = async (command: SessionCommand, message: NormalizedMessage): Promise<string> => {
+    const chat = conversation(message)
+    switch (command.kind) {
+      case 'new':
+        await bridge.sessionNew({ ...chat, content: message.content })
+        return sessionNewText()
+      case 'help':
+        return sessionHelpText()
+      default: {
+        const _exhaustive: never = command
+        throw new Error(`unhandled session command: ${String(_exhaustive)}`)
+      }
+    }
+  }
+
+  const log = (message: string) => {
+    try {
+      appendFileSync('/tmp/dsh-lark-approval.log', `[${new Date().toISOString()}] ${message}\n`)
+    } catch {}
+    logger.info(`dsh-lark: ${message}`)
+  }
+  const lastMessageByChat = new Map<string, string>()
+  const replyToFor = (chatId: string): string | undefined => lastMessageByChat.get(chatId)
+  const approval = buildApprovalSender(channel, bridge.chatForSession.bind(bridge), log, replyToFor)
+
+  if (ctx !== undefined) {
+    (ctx as unknown as ApprovalEventContext).on('approval/request', (req, next) => {
+      if (config.approvalCards !== true) return next()
+      if (req.agent === undefined || !bridge.ownsAgent(req.agent)) return next()
+      log(`approval/request: claiming ${String(req.agent?.session?.id)}`)
+      return approval.ask(req)
+    }, true)
+  }
+
   const unsubscribers = [
     channel.on('message', async (message: NormalizedMessage) => {
       const replyInThread = message.threadId !== undefined
+      if (message.messageId) lastMessageByChat.set(message.chatId, message.messageId)
       try {
+        const command = parseWorkspaceCommand(message.content)
+        if (command !== undefined) {
+          const text = await runWorkspaceCommand(command, message)
+          if (text !== null) {
+            await channel.send(message.chatId, { markdown: text }, {
+              replyTo: message.messageId,
+              replyInThread,
+            })
+          }
+          return
+        }
+        const sessionCommand = parseSessionCommand(message.content)
+        if (sessionCommand !== undefined) {
+          const text = await runSessionCommand(sessionCommand, message)
+          await channel.send(message.chatId, { markdown: text }, {
+            replyTo: message.messageId,
+            replyInThread,
+          })
+          return
+        }
         const text = await bridge.reply(message)
         await channel.send(message.chatId, { markdown: text }, {
           replyTo: message.messageId,
@@ -60,6 +178,24 @@ export async function startChannel(
         }).catch((sendError: unknown) => {
           logError(`dsh-lark: fallback reply failed: ${sendError instanceof Error ? sendError.message : String(sendError)}`)
         })
+      }
+    }),
+    channel.on('cardAction', async (event: CardActionEvent) => {
+      const value = event.action?.value
+      if (typeof value !== 'object' || value === null) return
+      const payload = value as Record<string, unknown>
+      if (payload.action === 'approval' && typeof payload.approvalId === 'string') {
+        const outcome = payload.outcome === 'rejected' ? 'rejected' : 'allowed-once'
+        await approval.onCardAction(payload.approvalId, outcome)
+        return
+      }
+      if (payload.action !== 'switch-workspace' || typeof payload.path !== 'string') return
+      try {
+        const workspace = await bridge.workspaceSwitch({ chatId: event.chatId, chatType: 'p2p' }, payload.path)
+        await channel.send(event.chatId, { markdown: workspaceSwitchedText(workspace) })
+      } catch (error: unknown) {
+        logError(`dsh-lark: card workspace switch failed: ${error instanceof Error ? error.message : String(error)}`)
+        await channel.send(event.chatId, { text: '切换失败：' + (error instanceof Error ? error.message : String(error)) }).catch(() => undefined)
       }
     }),
     channel.on('reconnecting', () => { logger.warn('dsh-lark: WebSocket reconnecting') }),
